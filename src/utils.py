@@ -514,3 +514,271 @@ def simulate_crossed_re_data(n_rows, n_cols, beta, sigma_a, sigma_b,
     y = np.random.binomial(1, probs)
     
     return X, y, row_groups, col_groups, a_true, b_true
+
+
+def estimate_variance_components_em_probit(X, y, row_groups, col_groups, 
+                                        max_iter=100, tol=1e-6, verbose=False):
+    """
+    Estimate variance components using EM algorithm for probit with additive row/column effects.
+    
+    This method uses the latent variable formulation:
+    Z_ij = β'x_ij + A_i + B_j + ε_ij, ε_ij ~ N(0,1)
+    Y_ij = I(Z_ij > 0)
+    
+    The EM algorithm alternates between:
+    E-step: Compute E[Z_ij | Y_ij, current parameters] using truncated normal
+    M-step: Update A_i, B_j via closed-form least squares on pseudo-responses
+    
+    Parameters
+    ----------
+    X : array-like, shape (n_obs, p)
+        Predictor matrix (without intercept)
+    y : array-like, shape (n_obs,)
+        Binary response vector  
+    row_groups : array-like, shape (n_obs,)
+        Row group indicators
+    col_groups : array-like, shape (n_obs,)
+        Column group indicators
+    max_iter : int, default=100
+        Maximum EM iterations
+    tol : float, default=1e-6
+        Convergence tolerance for log-likelihood
+    verbose : bool, default=False
+        Whether to print iteration progress
+        
+    Returns
+    -------
+    dict
+        Results containing:
+        - 'sigma_a_sq': Estimated row variance component
+        - 'sigma_b_sq': Estimated column variance component
+        - 'row_effects': Estimated row effects A_i  
+        - 'col_effects': Estimated column effects B_j
+        - 'beta': Fixed effect coefficients
+        - 'log_likelihood': Final log-likelihood
+        - 'n_iter': Number of iterations to convergence
+        - 'converged': Whether algorithm converged
+        - 'computation_time': Time taken
+    """
+    import time
+    from scipy import stats
+    from scipy.special import ndtr
+    from probit_models import MarginalProbit
+    
+    start_time = time.time()
+    
+    # Setup
+    X_design = np.column_stack([np.ones(len(y)), X])
+    n_obs = len(y)
+    n_rows = len(np.unique(row_groups))
+    n_cols = len(np.unique(col_groups))
+    
+    if verbose:
+        print(f"EM Algorithm for Probit with {n_rows} row + {n_cols} column effects")
+        print(f"Data: {n_obs} observations")
+    
+    # Initialize with marginal probit estimates
+    marginal_model = MarginalProbit()
+    marginal_model.fit(X_design, y)
+    beta = marginal_model.gamma.copy()
+    
+    # Initialize row and column effects to zero (centered)
+    row_effects = np.zeros(n_rows)
+    col_effects = np.zeros(n_cols)
+    
+    # Storage for convergence monitoring
+    log_likelihoods = []
+    
+    if verbose:
+        print(f"Initial β: {beta}")
+    
+    for iteration in range(max_iter):
+        
+        # ==================== E-STEP ====================
+        # Compute current linear predictor η_ij = β'x_ij + A_i + B_j  
+        eta = X_design @ beta + row_effects[row_groups] + col_effects[col_groups]
+        
+        # Compute pseudo-responses Z*_ij = E[Z_ij | Y_ij, η_ij]
+        # Formula: Z* = η + κ * φ(κη) / Φ(κη) where κ = 2Y - 1
+        kappa = 2 * y - 1  # {-1, +1}
+        kappa_eta = kappa * eta
+        
+        # Compute truncated normal expectation (Mills ratio)
+        # Handle numerical issues carefully
+        kappa_eta_clipped = np.clip(kappa_eta, -10, 10)
+        phi_kappa_eta = stats.norm.pdf(kappa_eta_clipped)
+        Phi_kappa_eta = ndtr(kappa_eta_clipped)
+        
+        # Avoid division by zero
+        Phi_kappa_eta = np.clip(Phi_kappa_eta, 1e-10, 1 - 1e-10)
+        mills_ratio = phi_kappa_eta / Phi_kappa_eta
+        
+        # E-step: pseudo-responses  
+        z_star = eta + kappa * mills_ratio
+        
+        # Remove fixed effects to get pseudo-responses for random effects
+        r = z_star - X_design @ beta
+        
+        # ==================== M-STEP ====================
+        # Update row and column effects via closed-form least squares
+        # Solve: min Σ(r_ij - A_i - B_j)² subject to Σ A_i = Σ B_j = 0
+        
+        # Compute row and column means of pseudo-responses
+        row_sums = np.zeros(n_rows)
+        row_counts = np.zeros(n_rows)
+        col_sums = np.zeros(n_cols)
+        col_counts = np.zeros(n_cols)
+        
+        for i, (row_id, col_id, r_val) in enumerate(zip(row_groups, col_groups, r)):
+            row_sums[row_id] += r_val
+            row_counts[row_id] += 1
+            col_sums[col_id] += r_val  
+            col_counts[col_id] += 1
+        
+        # Compute means (handle empty groups)
+        row_means = np.divide(row_sums, row_counts, 
+                             out=np.zeros_like(row_sums), where=row_counts>0)
+        col_means = np.divide(col_sums, col_counts,
+                             out=np.zeros_like(col_sums), where=col_counts>0)
+        
+        # Closed-form solution with centering constraints
+        grand_mean = r.mean()
+        new_row_effects = row_means - grand_mean/2
+        new_col_effects = col_means - grand_mean/2
+        
+        # Enforce exact centering: Σ A_i = Σ B_j = 0
+        new_row_effects = new_row_effects - new_row_effects.mean()
+        new_col_effects = new_col_effects - new_col_effects.mean()
+        
+        # ==================== CONVERGENCE CHECK ====================
+        # Compute current log-likelihood
+        current_eta = X_design @ beta + new_row_effects[row_groups] + new_col_effects[col_groups]
+        current_eta_clipped = np.clip(current_eta, -10, 10)
+        
+        log_lik = np.sum(
+            y * np.log(ndtr(current_eta_clipped)) + 
+            (1 - y) * np.log(ndtr(-current_eta_clipped))
+        )
+        log_likelihoods.append(log_lik)
+        
+        # Check for convergence
+        if iteration > 0:
+            ll_change = log_lik - log_likelihoods[-2]
+            max_effect_change = max(
+                np.max(np.abs(new_row_effects - row_effects)),
+                np.max(np.abs(new_col_effects - col_effects))
+            )
+            
+            if verbose and iteration % 10 == 0:
+                print(f"  Iter {iteration:3d}: LL = {log_lik:.6f}, ΔLL = {ll_change:.2e}, "
+                      f"Max Δ effect = {max_effect_change:.2e}")
+            
+            # Convergence criteria: log-likelihood change AND parameter change
+            if abs(ll_change) < tol and max_effect_change < tol:
+                if verbose:
+                    print(f"  Converged at iteration {iteration}")
+                break
+        
+        # Update effects for next iteration
+        row_effects = new_row_effects
+        col_effects = new_col_effects
+        
+    else:
+        if verbose:
+            print(f"  Did not converge after {max_iter} iterations")
+    
+    # ==================== FINAL RESULTS ====================
+    converged = iteration < max_iter - 1
+    
+    # Estimate variance components using theoretically sound method
+    # For EM in probit, we need to account for the uncertainty in the E-step
+    
+    # Compute conditional variance of pseudo-responses given current estimates
+    current_eta = X_design @ beta + row_effects[row_groups] + col_effects[col_groups]
+    current_eta_clipped = np.clip(current_eta, -10, 10)
+    
+    # Conditional variance of Z*_ij given Y_ij, η_ij (from truncated normal theory)
+    kappa = 2 * y - 1
+    kappa_eta = kappa * current_eta_clipped  
+    phi_kappa_eta = stats.norm.pdf(kappa_eta)
+    Phi_kappa_eta = np.clip(ndtr(kappa_eta), 1e-10, 1 - 1e-10)
+    
+    mills_ratio = phi_kappa_eta / Phi_kappa_eta
+    # Conditional variance: Var[Z*|Y,η] = 1 - λ(κη) * (κη + λ(κη))
+    conditional_var = 1 - mills_ratio * (kappa_eta + mills_ratio)
+    
+    # Method: ANOVA decomposition accounting for conditional variance
+    # This uses the fact that Var(A_i + B_j) = Var(A_i) + Var(B_j) + 2*Cov(A_i,B_j)
+    # For crossed design with centering constraints, Cov(A_i,B_j) ≈ 0
+    
+    # Compute residuals from additive model
+    fitted_effects = row_effects[row_groups] + col_effects[col_groups]
+    residuals = z_star - X_design @ beta - fitted_effects
+    
+    # Estimate noise variance from residuals (accounting for conditional uncertainty)
+    noise_var = np.mean(conditional_var)  # Average conditional variance
+    residual_var = np.var(residuals, ddof=1) if len(residuals) > 1 else 1.0
+    
+    # Total observed variance in pseudo-responses (minus fixed effects)
+    total_pseudo_var = np.var(z_star - X_design @ beta, ddof=1) if len(z_star) > 1 else 0.0
+    
+    # Variance decomposition: Total = Row + Col + Noise
+    # Use method of moments with bias correction
+    raw_effect_var = np.var(fitted_effects, ddof=1) if len(fitted_effects) > 1 else 0.0
+    
+    # Subtract estimated noise to get signal variance
+    signal_var = max(0, raw_effect_var - noise_var / 2)  # Conservative correction
+    
+    # Allocate signal variance proportionally to row vs column effects
+    row_var_raw = np.var(row_effects, ddof=1) if n_rows > 1 else 0.0
+    col_var_raw = np.var(col_effects, ddof=1) if n_cols > 1 else 0.0
+    total_raw = row_var_raw + col_var_raw
+    
+    if total_raw > 1e-8:  # Avoid division by zero
+        row_prop = row_var_raw / total_raw
+        col_prop = col_var_raw / total_raw
+        
+        sigma_a_sq = signal_var * row_prop
+        sigma_b_sq = signal_var * col_prop
+    else:
+        sigma_a_sq = 0.0
+        sigma_b_sq = 0.0
+    
+    # Ensure non-negative and reasonable bounds
+    sigma_a_sq = max(0, min(sigma_a_sq, total_pseudo_var))
+    sigma_b_sq = max(0, min(sigma_b_sq, total_pseudo_var))
+    
+    # Debug info for tuning (only if verbose)
+    if verbose:
+        print(f"Debug variance estimation:")
+        print(f"  Raw row var: {row_var_raw:.4f}")  
+        print(f"  Raw col var: {col_var_raw:.4f}")
+        print(f"  Raw total: {total_raw:.4f}")
+        print(f"  Signal var: {signal_var:.4f}")
+        print(f"  Noise var: {noise_var:.4f}")
+        print(f"  Pseudo total var: {total_pseudo_var:.4f}")
+    
+    computation_time = time.time() - start_time
+    
+    if verbose:
+        print(f"Final Results:")
+        print(f"  σ_A² = {sigma_a_sq:.4f}")
+        print(f"  σ_B² = {sigma_b_sq:.4f}")
+        print(f"  Total = {sigma_a_sq + sigma_b_sq:.4f}")
+        print(f"  Final LL = {log_likelihoods[-1]:.4f}")
+        print(f"  Converged: {converged} ({iteration+1} iterations)")
+        print(f"  Time: {computation_time:.4f}s")
+    
+    return {
+        'sigma_a_sq': sigma_a_sq,
+        'sigma_b_sq': sigma_b_sq,
+        'row_effects': row_effects,
+        'col_effects': col_effects,
+        'beta': beta,
+        'log_likelihood': log_likelihoods[-1] if log_likelihoods else -np.inf,
+        'log_likelihood_trace': np.array(log_likelihoods),
+        'n_iter': iteration + 1,
+        'converged': converged,
+        'computation_time': computation_time,
+        'method': 'EM_probit'
+    }
