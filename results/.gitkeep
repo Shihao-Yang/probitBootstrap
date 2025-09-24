@@ -1,0 +1,12 @@
+# Results Directory
+
+This directory stores outputs from the probit bootstrap analysis.
+
+## Contents:
+- Generated plots and figures
+- Statistical results and summaries
+- Model outputs and diagnostics
+- Bootstrap analysis results
+
+Note: Large result files are ignored by Git.
+Important results should be committed manually.

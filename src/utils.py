@@ -1,0 +1,429 @@
+"""
+Utility functions for probit bootstrap project.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.special import ndtr
+import pandas as pd
+
+
+def plot_simulation_results(true_params, estimated_params, param_names=None, 
+                          title="Parameter Estimates vs True Values"):
+    """
+    Plot estimated parameters against true values.
+    
+    Parameters
+    ----------
+    true_params : array-like
+        True parameter values
+    estimated_params : array-like
+        Estimated parameter values
+    param_names : list, optional
+        Parameter names for labeling
+    title : str
+        Plot title
+    """
+    true_params = np.asarray(true_params)
+    estimated_params = np.asarray(estimated_params)
+    
+    if param_names is None:
+        param_names = [f"Parameter {i+1}" for i in range(len(true_params))]
+    
+    plt.figure(figsize=(10, 6))
+    
+    # Scatter plot
+    plt.subplot(1, 2, 1)
+    plt.scatter(true_params, estimated_params, alpha=0.7)
+    plt.plot([true_params.min(), true_params.max()], 
+             [true_params.min(), true_params.max()], 'r--', alpha=0.8)
+    plt.xlabel('True Values')
+    plt.ylabel('Estimated Values')
+    plt.title('Estimates vs True Values')
+    plt.grid(True, alpha=0.3)
+    
+    # Bar plot of differences
+    plt.subplot(1, 2, 2)
+    differences = estimated_params - true_params
+    bars = plt.bar(range(len(differences)), differences, alpha=0.7)
+    plt.axhline(y=0, color='r', linestyle='--', alpha=0.8)
+    plt.xlabel('Parameters')
+    plt.ylabel('Estimation Error')
+    plt.title('Estimation Errors')
+    plt.xticks(range(len(param_names)), param_names, rotation=45)
+    plt.grid(True, alpha=0.3)
+    
+    # Color bars based on sign
+    for bar, diff in zip(bars, differences):
+        if diff > 0:
+            bar.set_color('lightcoral')
+        else:
+            bar.set_color('lightblue')
+    
+    plt.tight_layout()
+    plt.suptitle(title, y=1.02)
+    plt.show()
+
+
+def plot_bootstrap_distributions(bootstrap_results, true_params=None, 
+                                param_names=None, figsize=(15, 10)):
+    """
+    Plot bootstrap parameter distributions.
+    
+    Parameters
+    ----------
+    bootstrap_results : dict
+        Results from bootstrap analysis
+    true_params : dict, optional
+        True parameter values for comparison
+    param_names : list, optional
+        Parameter names
+    figsize : tuple
+        Figure size
+    """
+    fig, axes = plt.subplots(2, 2, figsize=figsize)
+    axes = axes.ravel()
+    
+    # Beta parameters
+    beta_boot = bootstrap_results['beta']
+    n_beta = beta_boot.shape[1]
+    
+    if param_names is None:
+        beta_names = [f'β_{i}' for i in range(n_beta)]
+    else:
+        beta_names = param_names[:n_beta]
+    
+    # Plot beta distributions
+    ax = axes[0]
+    for i in range(min(n_beta, 3)):  # Plot first 3 betas
+        ax.hist(beta_boot[:, i], alpha=0.6, bins=30, 
+                label=beta_names[i], density=True)
+        if true_params is not None and 'beta' in true_params:
+            ax.axvline(true_params['beta'][i], color='red', 
+                      linestyle='--', alpha=0.8)
+    ax.set_xlabel('Parameter Value')
+    ax.set_ylabel('Density')
+    ax.set_title('Bootstrap Distributions: β parameters')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    # Sigma_A^2
+    ax = axes[1]
+    ax.hist(bootstrap_results['sigma_A_sq'], bins=30, alpha=0.7, 
+            color='lightblue', density=True)
+    if true_params is not None and 'sigma_A_sq' in true_params:
+        ax.axvline(true_params['sigma_A_sq'], color='red', 
+                  linestyle='--', alpha=0.8, label='True value')
+        ax.legend()
+    ax.set_xlabel('σ²_A')
+    ax.set_ylabel('Density')
+    ax.set_title('Bootstrap Distribution: σ²_A')
+    ax.grid(True, alpha=0.3)
+    
+    # Sigma_B^2
+    ax = axes[2]
+    ax.hist(bootstrap_results['sigma_B_sq'], bins=30, alpha=0.7, 
+            color='lightgreen', density=True)
+    if true_params is not None and 'sigma_B_sq' in true_params:
+        ax.axvline(true_params['sigma_B_sq'], color='red', 
+                  linestyle='--', alpha=0.8, label='True value')
+        ax.legend()
+    ax.set_xlabel('σ²_B')
+    ax.set_ylabel('Density')
+    ax.set_title('Bootstrap Distribution: σ²_B')
+    ax.grid(True, alpha=0.3)
+    
+    # Convergence rate info
+    ax = axes[3]
+    conv_rate = bootstrap_results['convergence_rate']
+    n_converged = bootstrap_results['n_converged']
+    n_total = bootstrap_results['n_total']
+    
+    ax.bar(['Converged', 'Failed'], [n_converged, n_total - n_converged], 
+           color=['lightgreen', 'lightcoral'], alpha=0.7)
+    ax.set_ylabel('Number of Iterations')
+    ax.set_title(f'Bootstrap Convergence\n({conv_rate:.1%} success rate)')
+    ax.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.show()
+
+
+def summary_statistics(arc_estimator, bootstrap_results=None, ci_results=None):
+    """
+    Print summary statistics for fitted model.
+    
+    Parameters
+    ----------
+    arc_estimator : ARCEstimator
+        Fitted ARC estimator
+    bootstrap_results : dict, optional
+        Bootstrap results
+    ci_results : dict, optional
+        Confidence interval results
+    """
+    print("=== ARC Estimator Summary ===")
+    print(f"Fitted: {arc_estimator.fitted}")
+    
+    if arc_estimator.fitted:
+        print("\nRegression Coefficients (β):")
+        for i, beta_i in enumerate(arc_estimator.beta):
+            if ci_results is not None and 'beta' in ci_results:
+                ci_lower = ci_results['beta']['lower'][i]
+                ci_upper = ci_results['beta']['upper'][i]
+                print(f"  β_{i}: {beta_i:.6f} [{ci_lower:.6f}, {ci_upper:.6f}]")
+            else:
+                print(f"  β_{i}: {beta_i:.6f}")
+        
+        print(f"\nVariance Components:")
+        if ci_results is not None:
+            print(f"  σ²_A: {arc_estimator.sigma_A_sq:.6f} "
+                  f"[{ci_results['sigma_A_sq']['lower']:.6f}, "
+                  f"{ci_results['sigma_A_sq']['upper']:.6f}]")
+            print(f"  σ²_B: {arc_estimator.sigma_B_sq:.6f} "
+                  f"[{ci_results['sigma_B_sq']['lower']:.6f}, "
+                  f"{ci_results['sigma_B_sq']['upper']:.6f}]")
+        else:
+            print(f"  σ²_A: {arc_estimator.sigma_A_sq:.6f}")
+            print(f"  σ²_B: {arc_estimator.sigma_B_sq:.6f}")
+        
+        print(f"\nARC Parameters:")
+        print(f"  γ: {arc_estimator.gamma}")
+        print(f"  τ²_A: {arc_estimator.tau_A_sq:.6f}")
+        print(f"  τ²_B: {arc_estimator.tau_B_sq:.6f}")
+        
+        if bootstrap_results is not None:
+            conv_rate = bootstrap_results['convergence_rate']
+            print(f"\nBootstrap Info:")
+            print(f"  Convergence rate: {conv_rate:.1%}")
+            print(f"  Successful iterations: {bootstrap_results['n_converged']}")
+            print(f"  Total iterations: {bootstrap_results['n_total']}")
+
+
+def create_simulation_design(n_obs_list, n_rows_list, n_cols_list, 
+                           beta_configs, variance_configs):
+    """
+    Create a factorial design for simulation studies.
+    
+    Parameters
+    ----------
+    n_obs_list : list
+        Sample sizes to test
+    n_rows_list : list
+        Number of rows to test
+    n_cols_list : list
+        Number of columns to test
+    beta_configs : list
+        Beta coefficient configurations
+    variance_configs : list
+        Variance component configurations
+        
+    Returns
+    -------
+    design : list
+        List of simulation configurations
+    """
+    design = []
+    
+    for n_obs in n_obs_list:
+        for n_rows in n_rows_list:
+            for n_cols in n_cols_list:
+                for beta_config in beta_configs:
+                    for var_config in variance_configs:
+                        config = {
+                            'n_obs': n_obs,
+                            'n_rows': n_rows,
+                            'n_cols': n_cols,
+                            'beta': beta_config['beta'],
+                            'beta_name': beta_config['name'],
+                            'sigma_A': var_config['sigma_A'],
+                            'sigma_B': var_config['sigma_B'],
+                            'variance_name': var_config['name']
+                        }
+                        design.append(config)
+    
+    return design
+
+
+def compute_mse(estimates, true_values):
+    """
+    Compute mean squared error.
+    
+    Parameters
+    ----------
+    estimates : array-like
+        Parameter estimates
+    true_values : array-like
+        True parameter values
+        
+    Returns
+    -------
+    mse : float
+        Mean squared error
+    """
+    estimates = np.asarray(estimates)
+    true_values = np.asarray(true_values)
+    
+    return np.mean((estimates - true_values) ** 2)
+
+
+def compute_coverage_probability(ci_lower, ci_upper, true_values):
+    """
+    Compute coverage probability of confidence intervals.
+    
+    Parameters
+    ----------
+    ci_lower : array-like
+        Lower bounds of confidence intervals
+    ci_upper : array-like
+        Upper bounds of confidence intervals
+    true_values : array-like
+        True parameter values
+        
+    Returns
+    -------
+    coverage : float
+        Coverage probability
+    """
+    ci_lower = np.asarray(ci_lower)
+    ci_upper = np.asarray(ci_upper)
+    true_values = np.asarray(true_values)
+    
+    covered = (ci_lower <= true_values) & (true_values <= ci_upper)
+    return np.mean(covered)
+
+
+def generate_sparse_design(n_rows, n_cols, density=0.1, random_state=None):
+    """
+    Generate sparse observation pattern for crossed design.
+    
+    Parameters
+    ----------
+    n_rows : int
+        Number of rows
+    n_cols : int
+        Number of columns
+    density : float
+        Proportion of cells to observe
+    random_state : int, optional
+        Random seed
+        
+    Returns
+    -------
+    row_indices : ndarray
+        Row indices of observed cells
+    col_indices : ndarray
+        Column indices of observed cells
+    """
+    if random_state is not None:
+        np.random.seed(random_state)
+    
+    total_cells = n_rows * n_cols
+    n_observed = int(total_cells * density)
+    
+    # Generate all possible (row, col) pairs
+    all_pairs = [(i, j) for i in range(n_rows) for j in range(n_cols)]
+    
+    # Sample without replacement
+    observed_indices = np.random.choice(
+        len(all_pairs), size=n_observed, replace=False
+    )
+    
+    observed_pairs = [all_pairs[i] for i in observed_indices]
+    
+    row_indices = np.array([pair[0] for pair in observed_pairs])
+    col_indices = np.array([pair[1] for pair in observed_pairs])
+    
+    return row_indices, col_indices
+
+
+def print_method_comparison(results_dict, true_params, methods=['ARC', 'Marginal']):
+    """
+    Print comparison table of different methods.
+    
+    Parameters
+    ----------
+    results_dict : dict
+        Dictionary with method names as keys and results as values
+    true_params : dict
+        True parameter values
+    methods : list
+        Methods to compare
+    """
+    print("=== Method Comparison ===")
+    print(f"{'Parameter':<12} {'True Value':<12} ", end="")
+    for method in methods:
+        print(f"{method:<12} {'Bias':<12} {'MSE':<12}", end="")
+    print()
+    print("-" * (12 + 12 + len(methods) * 24))
+    
+    # Compare beta parameters
+    for i, true_beta in enumerate(true_params['beta']):
+        print(f"β_{i:<11} {true_beta:<12.6f} ", end="")
+        for method in methods:
+            if method in results_dict:
+                est_beta = results_dict[method]['beta'][i]
+                bias = est_beta - true_beta
+                mse = bias ** 2
+                print(f"{est_beta:<12.6f} {bias:<12.6f} {mse:<12.6f}", end="")
+            else:
+                print(f"{'N/A':<12} {'N/A':<12} {'N/A':<12}", end="")
+        print()
+    
+    # Compare variance components
+    for param_name in ['sigma_A_sq', 'sigma_B_sq']:
+        if param_name in true_params:
+            true_val = true_params[param_name]
+            print(f"{param_name:<11} {true_val:<12.6f} ", end="")
+            for method in methods:
+                if method in results_dict and param_name in results_dict[method]:
+                    est_val = results_dict[method][param_name]
+                    bias = est_val - true_val
+                    mse = bias ** 2
+                    print(f"{est_val:<12.6f} {bias:<12.6f} {mse:<12.6f}", end="")
+                else:
+                    print(f"{'N/A':<12} {'N/A':<12} {'N/A':<12}", end="")
+            print()
+
+
+def save_results(results, filename):
+    """
+    Save results to file.
+    
+    Parameters
+    ----------
+    results : dict
+        Results dictionary
+    filename : str
+        Output filename
+    """
+    import pickle
+    
+    with open(filename, 'wb') as f:
+        pickle.dump(results, f)
+    
+    print(f"Results saved to {filename}")
+
+
+def load_results(filename):
+    """
+    Load results from file.
+    
+    Parameters
+    ----------
+    filename : str
+        Input filename
+        
+    Returns
+    -------
+    results : dict
+        Loaded results dictionary
+    """
+    import pickle
+    
+    with open(filename, 'rb') as f:
+        results = pickle.load(f)
+    
+    print(f"Results loaded from {filename}")
+    return results

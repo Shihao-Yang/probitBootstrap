@@ -1,0 +1,11 @@
+# Data Directory
+
+This directory is for storing datasets used in the probit bootstrap project.
+
+## Structure:
+- Raw data files (CSV, Excel, etc.)
+- Processed datasets
+- Simulation outputs
+
+Note: Actual data files are ignored by Git for privacy/size reasons.
+Add specific data files to version control manually if needed.
