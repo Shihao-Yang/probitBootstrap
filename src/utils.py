@@ -427,3 +427,90 @@ def load_results(filename):
     
     print(f"Results loaded from {filename}")
     return results
+
+
+def simulate_crossed_re_data(n_rows, n_cols, beta, sigma_a, sigma_b, 
+                           predictor_type='random', seed=None):
+    """
+    Simulate data from probit model with crossed random effects.
+    
+    Model: P(Y_ij = 1 | X_ij, a_i, b_j) = Φ(X_ij β + a_i + b_j)
+           a_i ~ N(0, σ_A²), b_j ~ N(0, σ_B²)
+    
+    Parameters
+    ----------
+    n_rows : int
+        Number of row groups
+    n_cols : int  
+        Number of column groups
+    beta : array-like
+        Fixed effect coefficients [β₀, β₁, ..., βₚ]
+    sigma_a : float
+        Row random effect standard deviation
+    sigma_b : float
+        Column random effect standard deviation  
+    predictor_type : str
+        Type of predictors: 'random', 'structured', or 'mixed'
+    seed : int, optional
+        Random seed
+        
+    Returns
+    -------
+    X : ndarray, shape (n_rows * n_cols, p)
+        Design matrix without intercept
+    y : ndarray, shape (n_rows * n_cols,)
+        Binary responses
+    row_groups : ndarray, shape (n_rows * n_cols,)
+        Row group indicators (0, 1, ..., n_rows-1)
+    col_groups : ndarray, shape (n_rows * n_cols,)
+        Column group indicators (0, 1, ..., n_cols-1)
+    a_true : ndarray, shape (n_rows,)
+        True row random effects
+    b_true : ndarray, shape (n_cols,)
+        True column random effects
+    """
+    if seed is not None:
+        np.random.seed(seed)
+    
+    beta = np.asarray(beta)
+    n_obs = n_rows * n_cols
+    p = len(beta) - 1  # Number of predictors (excluding intercept)
+    
+    # Generate row and column indicators
+    row_groups = np.repeat(np.arange(n_rows), n_cols)
+    col_groups = np.tile(np.arange(n_cols), n_rows)
+    
+    # Generate random effects
+    a_true = np.random.normal(0, sigma_a, n_rows)
+    b_true = np.random.normal(0, sigma_b, n_cols) 
+    
+    # Generate predictors
+    if predictor_type == 'random':
+        X = np.random.randn(n_obs, p)
+    elif predictor_type == 'structured':
+        # Create some structure in predictors
+        X = np.zeros((n_obs, p))
+        for k in range(p):
+            # Mix of row-specific, column-specific, and random components
+            row_effect = 0.3 * np.random.randn(n_rows)[row_groups]
+            col_effect = 0.3 * np.random.randn(n_cols)[col_groups]
+            noise = 0.4 * np.random.randn(n_obs)
+            X[:, k] = row_effect + col_effect + noise
+    elif predictor_type == 'mixed':
+        X = np.random.randn(n_obs, p)
+        # Add some row/column structure to first predictor
+        if p > 0:
+            X[:, 0] += 0.2 * np.random.randn(n_rows)[row_groups]
+            X[:, 0] += 0.2 * np.random.randn(n_cols)[col_groups]
+    else:
+        raise ValueError(f"Unknown predictor_type: {predictor_type}")
+    
+    # Create design matrix with intercept
+    X_design = np.column_stack([np.ones(n_obs), X])
+    
+    # Generate responses
+    linear_pred = X_design @ beta + a_true[row_groups] + b_true[col_groups]
+    probs = ndtr(linear_pred)  # Probit link: Φ(linear_pred)
+    y = np.random.binomial(1, probs)
+    
+    return X, y, row_groups, col_groups, a_true, b_true
