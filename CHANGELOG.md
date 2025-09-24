@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2025-09-23
+
+### Added
+- Comprehensive marginal probit bias verification script (`test_marginal_bias.py`)
+- Large-scale simulation testing with configurable parameters
+- Statistical validation of theoretical bias relationship γ = β / √(1 + σ_A² + σ_B²)
+- Visualization plots for bias analysis saved to results folder
+- Git repository setup with proper .gitignore and documentation
+
+### Verified
+- Marginal probit model bias matches theoretical predictions (< 7% error)
+- Scale factor relationship confirmed through repeated simulations
+- Statistical tests validate no significant deviation from theory
+- Results demonstrate robustness across 20+ simulations with 10K+ observations each
+
 ## [0.1.0] - 2025-09-23
 
 ### Added
