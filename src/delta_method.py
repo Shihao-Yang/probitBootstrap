@@ -22,64 +22,6 @@ import numpy as np
 from scipy import stats
 
 
-def simulate_crossed_data(n_rows, n_cols, n_covars, missing_rate=0.0, beta=None, sigma2_a=0.25, sigma2_b=0.16, seed=None):
-    """
-    Simulate crossed random effects data for delta method testing.
-    Returns data in matrix format for convenience.
-    """
-    if seed is not None:
-        np.random.seed(seed)
-    
-    if beta is None:
-        beta = np.array([0.5, -0.3])  # Default beta
-    
-    observation_rate = 1.0 - missing_rate
-    sigma_a, sigma_b = np.sqrt(sigma2_a), np.sqrt(sigma2_b)
-    
-    # Generate true random effects (centered)
-    a_true = np.random.normal(0, sigma_a, n_rows)
-    b_true = np.random.normal(0, sigma_b, n_cols)
-    a_true = a_true - a_true.mean()
-    b_true = b_true - b_true.mean()
-    
-    # Create full crossed design
-    n_total = n_rows * n_cols
-    X_full = np.zeros((n_total, n_covars))
-    
-    for k in range(n_covars):
-        if k == 0:
-            X_full[:, k] = 1.0  # Intercept
-        elif k == 1:
-            X_full[:, k] = np.random.normal(0, 1, n_total)  # Continuous
-        else:
-            X_full[:, k] = np.random.binomial(1, 0.5, n_total)  # Binary
-    
-    # Generate responses
-    row_idx = np.repeat(np.arange(n_rows), n_cols)
-    col_idx = np.tile(np.arange(n_cols), n_rows)
-    linear_pred = X_full @ beta
-    random_effects = a_true[row_idx] + b_true[col_idx]
-    z = linear_pred + random_effects + np.random.normal(0, 1, n_total)
-    y = (z > 0).astype(int)
-    
-    # Convert to matrix format
-    Y = y.reshape(n_rows, n_cols)
-    X = X_full.reshape(n_rows, n_cols, n_covars)
-    
-    # Create missing data mask
-    mask = np.ones((n_rows, n_cols), dtype=bool)
-    if missing_rate > 0:
-        n_missing = int(missing_rate * n_total)
-        missing_indices = np.random.choice(n_total, n_missing, replace=False)
-        missing_rows = missing_indices // n_cols
-        missing_cols = missing_indices % n_cols
-        mask[missing_rows, missing_cols] = False
-    
-    true_effects = {'A': a_true, 'B': b_true}
-    
-    return Y, X, mask, true_effects
-
-
 class DeltaMethodEffects:
     """
     Delta method estimation of row and column effects.
@@ -236,6 +178,97 @@ class DeltaMethodEffects:
             return self.fit_complete_data(Y, X, beta)
         else:
             return self.fit_missing_data(Y, X, beta, mask)
+    
+    def fit_sparse(self, X, y, row_indices, col_indices, beta, n_rows=None, n_cols=None):
+        """
+        Fit effects using sparse data format from simulate_probit_data.
+        
+        Parameters:
+        -----------
+        X : ndarray, shape (n_obs, n_features)
+            Covariate matrix
+        y : ndarray, shape (n_obs,)
+            Binary response vector
+        row_indices : ndarray, shape (n_obs,)
+            Row indices for each observation
+        col_indices : ndarray, shape (n_obs,)
+            Column indices for each observation
+        beta : ndarray, shape (n_features,)
+            Fixed effect coefficients
+        n_rows : int, optional
+            Total number of rows (inferred if not provided)
+        n_cols : int, optional  
+            Total number of columns (inferred if not provided)
+        """
+        if n_rows is None:
+            n_rows = np.max(row_indices) + 1
+        if n_cols is None:
+            n_cols = np.max(col_indices) + 1
+            
+        # Compute pseudo-residuals for observed data
+        eta = X @ beta
+        p_ij = stats.norm.cdf(eta)
+        phi_eta = stats.norm.pdf(eta)
+        phi_eta = np.maximum(phi_eta, self.epsilon)
+        
+        r_ij = (y - p_ij) / phi_eta
+        weights = phi_eta**2 / (p_ij * (1 - p_ij)) if self.use_weights else None
+        
+        # Initialize effects
+        A = np.zeros(n_rows)
+        B = np.zeros(n_cols)
+        
+        # Iteratively solve for effects using sparse observations
+        for sweep in range(self.max_sweeps):
+            A_old, B_old = A.copy(), B.copy()
+            
+            # Update row effects
+            for i in range(n_rows):
+                obs_mask = (row_indices == i)
+                if np.any(obs_mask):
+                    obs_residuals = r_ij[obs_mask]
+                    obs_B = B[col_indices[obs_mask]]
+                    
+                    if self.use_weights:
+                        obs_weights = weights[obs_mask]
+                        numerator = np.sum((obs_residuals - obs_B) * obs_weights)
+                        denominator = np.sum(obs_weights)
+                        A[i] = numerator / denominator if denominator > 0 else 0.0
+                    else:
+                        A[i] = np.mean(obs_residuals - obs_B)
+            
+            # Update column effects
+            for j in range(n_cols):
+                obs_mask = (col_indices == j)
+                if np.any(obs_mask):
+                    obs_residuals = r_ij[obs_mask]
+                    obs_A = A[row_indices[obs_mask]]
+                    
+                    if self.use_weights:
+                        obs_weights = weights[obs_mask]
+                        numerator = np.sum((obs_residuals - obs_A) * obs_weights)
+                        denominator = np.sum(obs_weights)
+                        B[j] = numerator / denominator if denominator > 0 else 0.0
+                    else:
+                        B[j] = np.mean(obs_residuals - obs_A)
+            
+            # Re-center to maintain sum-to-zero constraints
+            A = A - np.mean(A)
+            B = B - np.mean(B)
+            
+            # Check convergence
+            if (np.max(np.abs(A - A_old)) < 1e-6 and 
+                np.max(np.abs(B - B_old)) < 1e-6):
+                self.converged = True
+                break
+        
+        self.A_est = A
+        self.B_est = B
+        
+        if not self.converged:
+            print(f"Warning: Delta method did not converge after {self.max_sweeps} sweeps")
+            
+        return self
     
     def estimate_variances(self):
         """Estimate variance components from the effects"""

@@ -13,8 +13,7 @@ from .probit_models import (
 )
 
 from .delta_method import (
-    DeltaMethodEffects,
-    simulate_crossed_data
+    DeltaMethodEffects
 )
 
 from .arc_method import (

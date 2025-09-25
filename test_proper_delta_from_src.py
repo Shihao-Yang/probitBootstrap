@@ -11,8 +11,8 @@ from scipy import stats
 # Add src directory to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
 
-from src.probit_models import MarginalProbit
-from src.delta_method import DeltaMethodEffects, simulate_crossed_data
+from src.probit_models import MarginalProbit, simulate_probit_data
+from src.delta_method import DeltaMethodEffects
 
 def test_single_scenario_proper():
     """
@@ -23,37 +23,38 @@ def test_single_scenario_proper():
     print("SINGLE SCENARIO - PROPER DELTA METHOD FROM SRC/")
     print("=" * 70)
     
-    # Generate test data exactly like the test file
+    # Generate test data using sparse simulation (better for research assumptions)
     np.random.seed(42)
     n_rows, n_cols = 20, 20
     n_covars = 2
+    n_obs = n_rows * n_cols  # Full observation for comparison
     
     true_params = {
         'beta': np.array([0.5, -0.3]),
-        'sigma2_a': 0.09,  # 0.3^2 
-        'sigma2_b': 0.09   # 0.3^2
+        'sigma_A': np.sqrt(0.09),  # 0.3 
+        'sigma_B': np.sqrt(0.09)   # 0.3
     }
     
-    Y, X, mask, true_effects = simulate_crossed_data(
-        n_rows, n_cols, n_covars, 
-        missing_rate=0.0,  # Fully observed
-        **true_params,
-        seed=42
+    X, y, row_indices, col_indices, true_effects_dict = simulate_probit_data(
+        n_obs, n_rows, n_cols, n_covars,
+        beta=true_params['beta'],
+        sigma_A=true_params['sigma_A'],
+        sigma_B=true_params['sigma_B'],
+        density=1.0,  # Full observation for comparison
+        random_state=42
     )
     
-    print(f"Data shape: {Y.shape}")
-    print(f"True σ²_a = {true_params['sigma2_a']:.3f}")
-    print(f"True σ²_b = {true_params['sigma2_b']:.3f}")
+    print(f"Data shape: {len(y)} observations")
+    print(f"Matrix dimensions: {n_rows}x{n_cols}")
+    print(f"True σ_a = {true_params['sigma_A']:.3f} (σ²_a = {true_params['sigma_A']**2:.3f})")
+    print(f"True σ_b = {true_params['sigma_B']:.3f} (σ²_b = {true_params['sigma_B']**2:.3f})")
     print(f"True β = {true_params['beta']}")
-    print(f"Missing rate: 0.0 (fully observed)")
+    print(f"Density: 1.0 (fully observed)")
     
     # First estimate fixed effects with marginal probit
     print(f"\nStep 1: Estimate fixed effects with marginal probit")
     marginal_model = MarginalProbit()
-    Y_flat = Y.ravel()
-    X_flat = X.reshape(-1, n_covars)  # Reshape to (n_total, n_covars)
-    
-    marginal_model.fit(X_flat, Y_flat)
+    marginal_model.fit(X, y)
     beta_est = marginal_model.gamma
     
     print(f"Marginal probit β estimate: {beta_est}")
@@ -61,21 +62,27 @@ def test_single_scenario_proper():
     # Step 2: Use delta method with estimated fixed effects
     print(f"\nStep 2: Delta method with proper implementation")
     
+    # Extract true effects for comparison
+    true_effects = {
+        'A': true_effects_dict['row_effects'],
+        'B': true_effects_dict['col_effects']
+    }
+    
     for use_weights in [False, True]:
         print(f"\n--- Delta Method ({'Weighted' if use_weights else 'Unweighted'}) ---")
         
         delta_model = DeltaMethodEffects(use_weights=use_weights)
-        delta_model.fit(Y, X, beta_est)
+        delta_model.fit_sparse(X, y, row_indices, col_indices, beta_est, n_rows, n_cols)
         
         sigma2_a_est, sigma2_b_est = delta_model.estimate_variances()
         
         print(f"Converged: {delta_model.converged}")
-        print(f"σ²_a estimate: {sigma2_a_est:.4f} (true: {true_params['sigma2_a']:.3f})")
-        print(f"σ²_b estimate: {sigma2_b_est:.4f} (true: {true_params['sigma2_b']:.3f})")
+        print(f"σ²_a estimate: {sigma2_a_est:.4f} (true: {true_params['sigma_A']**2:.3f})")
+        print(f"σ²_b estimate: {sigma2_b_est:.4f} (true: {true_params['sigma_B']**2:.3f})")
         
         # Compute bias
-        bias_a = (sigma2_a_est - true_params['sigma2_a']) / true_params['sigma2_a'] * 100
-        bias_b = (sigma2_b_est - true_params['sigma2_b']) / true_params['sigma2_b'] * 100
+        bias_a = (sigma2_a_est - true_params['sigma_A']**2) / true_params['sigma_A']**2 * 100
+        bias_b = (sigma2_b_est - true_params['sigma_B']**2) / true_params['sigma_B']**2 * 100
         
         print(f"σ²_a bias: {bias_a:.1f}%")
         print(f"σ²_b bias: {bias_b:.1f}%")
@@ -89,7 +96,7 @@ def test_single_scenario_proper():
         
         # Scaling factor
         gamma_est = np.sqrt(1 + sigma2_a_est + sigma2_b_est)
-        gamma_true = np.sqrt(1 + true_params['sigma2_a'] + true_params['sigma2_b'])
+        gamma_true = np.sqrt(1 + true_params['sigma_A']**2 + true_params['sigma_B']**2)
         bias_gamma = (gamma_est - gamma_true) / gamma_true * 100
         
         print(f"Scaling factor: {gamma_est:.6f} (true: {gamma_true:.6f}, bias: {bias_gamma:.1f}%)")
@@ -97,15 +104,22 @@ def test_single_scenario_proper():
         if not use_weights:
             # Store unweighted results for bootstrap
             result = {
-                'Y': Y,
                 'X': X,
-                'mask': mask,
+                'y': y,
+                'row_indices': row_indices,
+                'col_indices': col_indices,
+                'n_rows': n_rows,
+                'n_cols': n_cols,
                 'beta_est': beta_est,
                 'delta_model': delta_model,
                 'sigma2_a_est': sigma2_a_est,
                 'sigma2_b_est': sigma2_b_est,
                 'gamma_est': gamma_est,
-                'true_params': true_params,
+                'true_params': {
+                    'sigma2_a': true_params['sigma_A']**2,
+                    'sigma2_b': true_params['sigma_B']**2,
+                    'beta': true_params['beta']
+                },
                 'true_effects': true_effects,
                 'bias_a': bias_a,
                 'bias_b': bias_b,
@@ -125,16 +139,21 @@ def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.
     print("="*70)
     
     # Extract original parameters
-    Y_original = original_result['Y']
     X_original = original_result['X']
+    y_original = original_result['y']
+    row_indices_original = original_result['row_indices']
+    col_indices_original = original_result['col_indices']
+    n_rows = original_result['n_rows']
+    n_cols = original_result['n_cols']
     beta_est = original_result['beta_est']
-    n_rows, n_cols = Y_original.shape
-    n_covars = X_original.shape[2]
+    n_covars = X_original.shape[1]
+    n_obs = len(y_original)
     
     sigma2_a_orig = original_result['sigma2_a_est']
     sigma2_b_orig = original_result['sigma2_b_est']
     
     print(f"Bootstrap samples: {n_bootstrap}")
+    print(f"Data: {n_obs} observations, {n_rows}x{n_cols} matrix")
     print(f"Original estimates: σ²_a={sigma2_a_orig:.6f}, σ²_b={sigma2_b_orig:.6f}")
     
     # Bootstrap storage
@@ -148,26 +167,24 @@ def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.
             print(f"  Sample {b}/{n_bootstrap}")
         
         try:
-            # Generate bootstrap data using proper simulation
-            Y_boot, X_boot, mask_boot, _ = simulate_crossed_data(
-                n_rows, n_cols, n_covars,
-                missing_rate=0.0,
+            # Generate bootstrap data using sparse simulation
+            X_boot, y_boot, row_indices_boot, col_indices_boot, _ = simulate_probit_data(
+                n_obs, n_rows, n_cols, n_covars,
                 beta=beta_est,
-                sigma2_a=sigma2_a_orig,
-                sigma2_b=sigma2_b_orig,
-                seed=42 + b
+                sigma_A=np.sqrt(sigma2_a_orig),
+                sigma_B=np.sqrt(sigma2_b_orig),
+                density=1.0,  # Keep same density as original
+                random_state=42 + b
             )
             
             # Fit marginal probit on bootstrap data
             marginal_boot = MarginalProbit()
-            Y_boot_flat = Y_boot.ravel()
-            X_boot_flat = X_boot.reshape(-1, n_covars)
-            marginal_boot.fit(X_boot_flat, Y_boot_flat)
+            marginal_boot.fit(X_boot, y_boot)
             beta_boot = marginal_boot.gamma
             
             # Fit delta method on bootstrap data
             delta_boot = DeltaMethodEffects(use_weights=False)
-            delta_boot.fit(Y_boot, X_boot, beta_boot)
+            delta_boot.fit_sparse(X_boot, y_boot, row_indices_boot, col_indices_boot, beta_boot, n_rows, n_cols)
             
             sigma2_a_b, sigma2_b_b = delta_boot.estimate_variances()
             gamma_b = np.sqrt(1 + sigma2_a_b + sigma2_b_b)
