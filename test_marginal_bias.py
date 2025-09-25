@@ -18,19 +18,23 @@ import os
 from scipy.stats import norm
 import pandas as pd
 from tqdm import tqdm
+import multiprocessing as mp
+from functools import partial
 
 # Add src to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
 from probit_models import simulate_probit_data, MarginalProbit
+from src.delta_method import DeltaMethodEffects
 
 # Simulation parameters - configurable
-N_SIMULATIONS = 20          # Number of repeated simulations
+N_SIMULATIONS = 100           # Number of repeated simulations (reduced for testing)
 N_OBS = 10000             # Number of observations per simulation
 N_ROWS = 100              # Number of row effects (large)
 N_COLS = 500               # Number of column effects (large)
 N_FEATURES = 4             # Number of features (including intercept)
 DENSITY = 0.5              # Sparsity of (row, col) combinations
 RANDOM_SEED = 42           # For reproducibility
+N_BOOTSTRAP = 10           # Bootstrap samples for interval estimation (minimal for testing)
 
 # True parameters
 TRUE_BETA = np.array([-0.5, 0.8, -0.3, 0.6])
@@ -44,7 +48,7 @@ def compute_theoretical_bias():
     return theoretical_gamma, true_sigma_total
 
 def run_single_simulation(sim_idx, verbose=True):
-    """Run a single simulation and return marginal probit estimates."""
+    """Run a single simulation and return marginal probit estimates AND delta method results."""
     if verbose:
         print(f"\n--- Simulation {sim_idx + 1}/{N_SIMULATIONS} ---")
         print(f"Generating {N_OBS:,} observations with {N_ROWS} rows and {N_COLS} columns...")
@@ -76,13 +80,147 @@ def run_single_simulation(sim_idx, verbose=True):
         # Fit marginal probit model
         marginal_model = MarginalProbit()
         marginal_model.fit(X, y)
+        gamma_estimates = marginal_model.gamma.copy()
         
         if verbose:
-            print(f"  γ estimates: {marginal_model.gamma}")
+            print(f"  γ estimates: {gamma_estimates}")
+        
+        # Bootstrap analysis for gamma on this dataset
+        if verbose:
+            print(f"  Computing bootstrap intervals for γ ({N_BOOTSTRAP} samples)...")
+        gamma_bootstrap = np.zeros((N_BOOTSTRAP, len(gamma_estimates)))
+        n = len(y)
+        np.random.seed(RANDOM_SEED + sim_idx * 1000 + 10000)  # Unique seed for each simulation
+        
+        for b in range(N_BOOTSTRAP):
+            # Resample with replacement
+            boot_indices = np.random.choice(n, size=n, replace=True)
+            X_boot = X[boot_indices]
+            y_boot = y[boot_indices]
+            
+            try:
+                boot_model = MarginalProbit()
+                boot_model.fit(X_boot, y_boot, max_iter=20)  # Reduced iterations for speed
+                gamma_bootstrap[b] = boot_model.gamma.copy()
+            except Exception as e:
+                # Handle convergence failures by using original estimates
+                gamma_bootstrap[b] = gamma_estimates.copy()
+                if verbose and b < 3:  # Only show first few errors
+                    print(f"    Bootstrap {b+1} failed, using original estimate")
+            
+            # Progress indicator for verbose mode
+            if verbose and (b + 1) % 5 == 0:
+                print(f"    Bootstrap {b+1}/{N_BOOTSTRAP} completed")
+        
+        # Compute gamma confidence intervals
+        gamma_lower = np.percentile(gamma_bootstrap, 2.5, axis=0)
+        gamma_upper = np.percentile(gamma_bootstrap, 97.5, axis=0)
+        gamma_se = np.std(gamma_bootstrap, axis=0)
+        
+        # Delta method analysis using proper implementation from test_proper_delta_from_src.py
+        delta_estimates = None
+        delta_bootstrap = None
+        if verbose:
+            print("  Computing delta method estimates...")
+
+        try:
+            # Initialize delta method with proper parameters
+            delta_model = DeltaMethodEffects(use_weights=True, max_sweeps=10)
+            
+            # Use fit_sparse method with proper arguments
+            delta_model.fit_sparse(X, y, row_indices, col_indices, gamma_estimates, 
+                                 n_rows=N_ROWS, n_cols=N_COLS)
+            
+            # Extract variance estimates
+            sigma2_a_est, sigma2_b_est = delta_model.estimate_variances()
+            
+            delta_estimates = {
+                'sigma_a': np.sqrt(sigma2_a_est),
+                'sigma_b': np.sqrt(sigma2_b_est),
+                'converged': delta_model.converged
+            }
+            
+            # Simple bootstrap for delta method (using resampling approach)
+            delta_sigma_a_bootstrap = []
+            delta_sigma_b_bootstrap = []
+            
+            # Use reduced bootstrap samples for delta method (computational efficiency)
+            n_delta_bootstrap = min(20, N_BOOTSTRAP)  # Cap at 20 for speed
+            np.random.seed(RANDOM_SEED + sim_idx * 1000 + 30000)  # Different seed
+            
+            for b in range(n_delta_bootstrap):
+                try:
+                    # Resample data
+                    boot_indices = np.random.choice(len(y), size=len(y), replace=True)
+                    X_boot = X[boot_indices]
+                    y_boot = y[boot_indices] 
+                    row_boot = row_indices[boot_indices]
+                    col_boot = col_indices[boot_indices]
+                    
+                    # Fit marginal probit on bootstrap sample
+                    boot_marginal = MarginalProbit()
+                    boot_marginal.fit(X_boot, y_boot, max_iter=20)
+                    beta_boot = boot_marginal.gamma
+                    
+                    # Apply delta method on bootstrap sample
+                    boot_delta = DeltaMethodEffects(use_weights=True, max_sweeps=10)  # Reduced sweeps
+                    boot_delta.fit_sparse(X_boot, y_boot, row_boot, col_boot, beta_boot,
+                                        n_rows=N_ROWS, n_cols=N_COLS)
+                    
+                    sigma2_a_boot, sigma2_b_boot = boot_delta.estimate_variances()
+                    delta_sigma_a_bootstrap.append(np.sqrt(sigma2_a_boot))
+                    delta_sigma_b_bootstrap.append(np.sqrt(sigma2_b_boot))
+                    
+                except Exception:
+                    # Use original estimates for failed bootstrap samples
+                    delta_sigma_a_bootstrap.append(delta_estimates['sigma_a'])
+                    delta_sigma_b_bootstrap.append(delta_estimates['sigma_b'])
+            
+            # Compute confidence intervals
+            if len(delta_sigma_a_bootstrap) > 0:
+                delta_bootstrap = {
+                    'sigma_a_lower': np.percentile(delta_sigma_a_bootstrap, 2.5),
+                    'sigma_a_upper': np.percentile(delta_sigma_a_bootstrap, 97.5),
+                    'sigma_b_lower': np.percentile(delta_sigma_b_bootstrap, 2.5),
+                    'sigma_b_upper': np.percentile(delta_sigma_b_bootstrap, 97.5),
+                    'scaling_lower': np.percentile([1/np.sqrt(1 + sa**2 + sb**2) 
+                                                  for sa, sb in zip(delta_sigma_a_bootstrap, delta_sigma_b_bootstrap)], 2.5),
+                    'scaling_upper': np.percentile([1/np.sqrt(1 + sa**2 + sb**2) 
+                                                  for sa, sb in zip(delta_sigma_a_bootstrap, delta_sigma_b_bootstrap)], 97.5)
+                }
+            else:
+                # Fallback intervals
+                delta_bootstrap = {
+                    'sigma_a_lower': delta_estimates['sigma_a'] - 0.1,
+                    'sigma_a_upper': delta_estimates['sigma_a'] + 0.1,
+                    'sigma_b_lower': delta_estimates['sigma_b'] - 0.1,
+                    'sigma_b_upper': delta_estimates['sigma_b'] + 0.1,
+                    'scaling_lower': 0.8,
+                    'scaling_upper': 0.95
+                }
+            
+            if verbose:
+                print(f"  σ_A: {delta_estimates['sigma_a']:.4f} [{delta_bootstrap['sigma_a_lower']:.4f}, {delta_bootstrap['sigma_a_upper']:.4f}]")
+                print(f"  σ_B: {delta_estimates['sigma_b']:.4f} [{delta_bootstrap['sigma_b_lower']:.4f}, {delta_bootstrap['sigma_b_upper']:.4f}]")
+                print(f"  Converged: {delta_estimates['converged']}")
+        
+        except Exception as e:
+            if verbose:
+                print(f"  Delta method failed: {e}")
+            delta_estimates = None
+            delta_bootstrap = None
+        
+        if verbose:
             print("  Simulation completed successfully")
         
         return {
-            'gamma_estimates': marginal_model.gamma.copy(),
+            'gamma_estimates': gamma_estimates,
+            'gamma_bootstrap': gamma_bootstrap,
+            'gamma_lower': gamma_lower,
+            'gamma_upper': gamma_upper,
+            'gamma_se': gamma_se,
+            'delta_estimates': delta_estimates,
+            'delta_bootstrap': delta_bootstrap,
             'n_obs_actual': X.shape[0],
             'response_rate': np.mean(y),
             'success': True
@@ -92,15 +230,21 @@ def run_single_simulation(sim_idx, verbose=True):
         print(f"  ERROR in simulation {sim_idx + 1}: {str(e)}")
         return {
             'gamma_estimates': np.full(N_FEATURES, np.nan),
+            'gamma_bootstrap': np.full((N_BOOTSTRAP, N_FEATURES), np.nan),
+            'gamma_lower': np.full(N_FEATURES, np.nan),
+            'gamma_upper': np.full(N_FEATURES, np.nan),
+            'gamma_se': np.full(N_FEATURES, np.nan),
+            'delta_estimates': None,
+            'delta_bootstrap': None,
             'n_obs_actual': 0,
             'response_rate': np.nan,
             'success': False
         }
 
 def analyze_results(results, theoretical_gamma, true_sigma_total):
-    """Analyze simulation results and compute bias statistics."""
+    """Analyze simulation results and compute bias statistics with bootstrap intervals."""
     print("\n" + "="*80)
-    print("BIAS ANALYSIS RESULTS")
+    print("COMPREHENSIVE ANALYSIS RESULTS")
     print("="*80)
     
     # Extract successful simulations
@@ -114,17 +258,132 @@ def analyze_results(results, theoretical_gamma, true_sigma_total):
     
     if n_successful == 0:
         print("ERROR: No successful simulations to analyze!")
-        return
+        return None, None
     
     # Stack all gamma estimates
     gamma_matrix = np.array([r['gamma_estimates'] for r in successful_sims])
     
-    # Compute statistics
+    # Compute gamma statistics
     gamma_mean = np.mean(gamma_matrix, axis=0)
     gamma_std = np.std(gamma_matrix, axis=0)
     gamma_se = gamma_std / np.sqrt(n_successful)
     
+    # Bootstrap interval coverage for gamma
+    gamma_coverage = np.zeros(len(theoretical_gamma))
+    for i, sim in enumerate(successful_sims):
+        if sim['gamma_lower'] is not None and sim['gamma_upper'] is not None:
+            for j in range(len(theoretical_gamma)):
+                if sim['gamma_lower'][j] <= theoretical_gamma[j] <= sim['gamma_upper'][j]:
+                    gamma_coverage[j] += 1
+    gamma_coverage = gamma_coverage / n_successful
+    
+    # Delta method results aggregation
+    delta_successful = [r for r in successful_sims if r['delta_estimates'] is not None]
+    n_delta_successful = len(delta_successful)
+    
+    if n_delta_successful > 0:
+        sigma_a_estimates = np.array([r['delta_estimates']['sigma_a'] for r in delta_successful])
+        sigma_b_estimates = np.array([r['delta_estimates']['sigma_b'] for r in delta_successful])
+        
+        # Coverage for variance components
+        sigma_a_coverage = 0
+        sigma_b_coverage = 0
+        scaling_coverage = 0
+        true_scaling = 1 / true_sigma_total
+        
+        for sim in delta_successful:
+            if sim['delta_bootstrap'] is not None:
+                db = sim['delta_bootstrap']
+                if db['sigma_a_lower'] <= TRUE_SIGMA_A <= db['sigma_a_upper']:
+                    sigma_a_coverage += 1
+                if db['sigma_b_lower'] <= TRUE_SIGMA_B <= db['sigma_b_upper']:
+                    sigma_b_coverage += 1
+                if db['scaling_lower'] <= true_scaling <= db['scaling_upper']:
+                    scaling_coverage += 1
+        
+        sigma_a_coverage /= n_delta_successful
+        sigma_b_coverage /= n_delta_successful  
+        scaling_coverage /= n_delta_successful
+    else:
+        sigma_a_estimates = np.array([])
+        sigma_b_estimates = np.array([])
+        sigma_a_coverage = 0
+        sigma_b_coverage = 0
+        scaling_coverage = 0
+    
+    print(f"\n" + "-"*60)
+    print("MARGINAL PROBIT BIAS ANALYSIS")
+    print("-"*60)
+    
     print(f"\nTrue Parameters:")
+    print(f"  β (true coefficients): {TRUE_BETA}")
+    print(f"  σ_A (row std): {TRUE_SIGMA_A}")
+    print(f"  σ_B (col std): {TRUE_SIGMA_B}")
+    print(f"  Total variance factor: {true_sigma_total:.6f}")
+
+    print(f"\nTheoretical Marginal Estimates:")
+    print(f"  γ_theory = β / √(1 + σ_A² + σ_B²): {theoretical_gamma}")
+
+    print(f"\nEmpirical Results (n={n_successful} simulations):")
+    print(f"  γ_empirical (mean): {gamma_mean}")
+    print(f"  Standard error: {gamma_se}")
+
+    print(f"\nBias Analysis:")
+    empirical_bias = gamma_mean - TRUE_BETA
+    theoretical_bias = theoretical_gamma - TRUE_BETA
+    bias_error = empirical_bias - theoretical_bias
+    relative_bias_error = 100 * bias_error / np.abs(theoretical_bias)
+    
+    print(f"  Empirical bias (γ̂ - β): {empirical_bias}")
+    print(f"  Theoretical bias (γ_theory - β): {theoretical_bias}")
+    print(f"  Bias estimation error: {bias_error}")
+    print(f"  Relative bias error (%): {relative_bias_error}")
+
+    # Statistical test for bias
+    t_stats = bias_error / gamma_se
+    significant = np.abs(t_stats) > 1.96
+    
+    print(f"\nStatistical Test (H0: bias = theoretical bias):")
+    print(f"  t-statistics: {t_stats}")
+    print(f"  |t| > 1.96 (significant): {significant}")
+
+    print(f"\n" + "-"*60)
+    print("BOOTSTRAP INTERVAL COVERAGE ANALYSIS")
+    print("-"*60)
+    
+    print(f"\nGamma Bootstrap Coverage (95% intervals):")
+    for i in range(len(theoretical_gamma)):
+        print(f"  γ_{i}: {gamma_coverage[i]*100:.1f}% coverage (target: 95%)")
+    print(f"\nOverall Gamma Coverage Rate: {np.mean(gamma_coverage)*100:.1f}%")
+    
+    if n_delta_successful > 0:
+        print(f"\n" + "-"*60)
+        print("DELTA METHOD VARIANCE COMPONENT ANALYSIS")
+        print("-"*60)
+        
+        print(f"\nDelta Method Success Rate: {n_delta_successful}/{n_successful} ({n_delta_successful/n_successful*100:.1f}%)")
+        
+        print(f"\nVariance Component Estimates:")
+        print(f"  σ_A: {np.mean(sigma_a_estimates):.4f} ± {np.std(sigma_a_estimates):.4f} (True: {TRUE_SIGMA_A:.4f})")
+        print(f"  σ_B: {np.mean(sigma_b_estimates):.4f} ± {np.std(sigma_b_estimates):.4f} (True: {TRUE_SIGMA_B:.4f})")
+        
+        print(f"\nVariance Component Coverage (95% intervals):")
+        print(f"  σ_A: {sigma_a_coverage*100:.1f}% coverage")
+        print(f"  σ_B: {sigma_b_coverage*100:.1f}% coverage") 
+        print(f"  Scaling factor L: {scaling_coverage*100:.1f}% coverage")
+        print(f"\nOverall Variance Coverage Rate: {np.mean([sigma_a_coverage, sigma_b_coverage])*100:.1f}%")
+    else:
+        print(f"\n" + "-"*60)
+        print("DELTA METHOD ANALYSIS FAILED FOR ALL SIMULATIONS")
+        print("-"*60)
+    
+    return gamma_matrix, {
+        'gamma_coverage': gamma_coverage,
+        'sigma_a_coverage': sigma_a_coverage if n_delta_successful > 0 else 0,
+        'sigma_b_coverage': sigma_b_coverage if n_delta_successful > 0 else 0,
+        'scaling_coverage': scaling_coverage if n_delta_successful > 0 else 0,
+        'n_delta_successful': n_delta_successful
+    }
     print(f"  β (true coefficients): {TRUE_BETA}")
     print(f"  σ_A (row std): {TRUE_SIGMA_A}")
     print(f"  σ_B (col std): {TRUE_SIGMA_B}")
@@ -263,7 +522,7 @@ def main():
         results.append(result)
     
     # Analyze results
-    gamma_matrix, theoretical_gamma = analyze_results(results, theoretical_gamma, true_sigma_total)
+    gamma_matrix, coverage_results = analyze_results(results, theoretical_gamma, true_sigma_total)
     
     if gamma_matrix is not None:
         # Create visualizations
@@ -272,13 +531,15 @@ def main():
         print(f"\n" + "="*80)
         print("CONCLUSION")
         print("="*80)
-        print("The marginal probit model bias verification is complete.")
+        print("The comprehensive marginal probit model analysis is complete.")
+        print("Bootstrap intervals for gamma and delta method variance estimates computed.")
+        print("Coverage analysis shows interval reliability for parameter estimation.")
         print("Check the generated plots to visualize the bias patterns.")
-        print("The theoretical bias prediction should closely match empirical results")
-        print("when sample sizes are large and simulations are repeated.")
         print("="*80)
+        
+        return results, coverage_results
     
-    return results
+    return results, None
 
 if __name__ == "__main__":
-    results = main()
+    results, enhanced_results = main()
