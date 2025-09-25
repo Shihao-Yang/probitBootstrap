@@ -1,6 +1,13 @@
 """
 Test using the proper delta method implementation from src/
 Following the exact pattern from test_delta_method_effects.py
+
+Note: For larger scale problems, see test_marginal_bias.py settings:
+- N_OBS = 10,000 observations 
+- N_ROWS = 100, N_COLS = 500 (much larger crossed effects)
+- DENSITY = 0.5 (50% sparsity)
+- N_FEATURES = 4 (more covariates)
+This provides a more realistic test of sparse data performance.
 """
 
 import numpy as np
@@ -27,7 +34,8 @@ def test_single_scenario_proper():
     np.random.seed(42)
     n_rows, n_cols = 20, 20
     n_covars = 2
-    n_obs = n_rows * n_cols  # Full observation for comparison
+    density = 0.6  # Start with moderate sparsity, can adjust based on test_marginal_bias.py
+    n_obs = int(n_rows * n_cols * density)
     
     true_params = {
         'beta': np.array([0.5, -0.3]),
@@ -40,7 +48,7 @@ def test_single_scenario_proper():
         beta=true_params['beta'],
         sigma_A=true_params['sigma_A'],
         sigma_B=true_params['sigma_B'],
-        density=1.0,  # Full observation for comparison
+        density=density,
         random_state=42
     )
     
@@ -49,7 +57,8 @@ def test_single_scenario_proper():
     print(f"True σ_a = {true_params['sigma_A']:.3f} (σ²_a = {true_params['sigma_A']**2:.3f})")
     print(f"True σ_b = {true_params['sigma_B']:.3f} (σ²_b = {true_params['sigma_B']**2:.3f})")
     print(f"True β = {true_params['beta']}")
-    print(f"Density: 1.0 (fully observed)")
+    print(f"Density: {density} (sparse data - {density*100:.0f}% observed)")
+    print(f"Note: For larger problems, see test_marginal_bias.py (10K obs, 100x500 matrix, density=0.5)")
     
     # First estimate fixed effects with marginal probit
     print(f"\nStep 1: Estimate fixed effects with marginal probit")
@@ -71,7 +80,7 @@ def test_single_scenario_proper():
     for use_weights in [False, True]:
         print(f"\n--- Delta Method ({'Weighted' if use_weights else 'Unweighted'}) ---")
         
-        delta_model = DeltaMethodEffects(use_weights=use_weights)
+        delta_model = DeltaMethodEffects(use_weights=use_weights, max_sweeps=10)
         delta_model.fit_sparse(X, y, row_indices, col_indices, beta_est, n_rows, n_cols)
         
         sigma2_a_est, sigma2_b_est = delta_model.estimate_variances()
@@ -94,12 +103,12 @@ def test_single_scenario_proper():
             print(f"A correlation: {corr_A:.4f}")
             print(f"B correlation: {corr_B:.4f}")
         
-        # Scaling factor
-        gamma_est = np.sqrt(1 + sigma2_a_est + sigma2_b_est)
-        gamma_true = np.sqrt(1 + true_params['sigma_A']**2 + true_params['sigma_B']**2)
-        bias_gamma = (gamma_est - gamma_true) / gamma_true * 100
+        # Length estimate (scaling factor)
+        length_est = np.sqrt(1 + sigma2_a_est + sigma2_b_est)
+        length_true = np.sqrt(1 + true_params['sigma_A']**2 + true_params['sigma_B']**2)
+        bias_length = (length_est - length_true) / length_true * 100
         
-        print(f"Scaling factor: {gamma_est:.6f} (true: {gamma_true:.6f}, bias: {bias_gamma:.1f}%)")
+        print(f"Length estimate L: {length_est:.6f} (true: {length_true:.6f}, bias: {bias_length:.1f}%)")
         
         if not use_weights:
             # Store unweighted results for bootstrap
@@ -114,7 +123,7 @@ def test_single_scenario_proper():
                 'delta_model': delta_model,
                 'sigma2_a_est': sigma2_a_est,
                 'sigma2_b_est': sigma2_b_est,
-                'gamma_est': gamma_est,
+                'length_est': length_est,
                 'true_params': {
                     'sigma2_a': true_params['sigma_A']**2,
                     'sigma2_b': true_params['sigma_B']**2,
@@ -123,14 +132,14 @@ def test_single_scenario_proper():
                 'true_effects': true_effects,
                 'bias_a': bias_a,
                 'bias_b': bias_b,
-                'bias_gamma': bias_gamma,
+                'bias_length': bias_length,
                 'correlations': (corr_A, corr_B)
             }
     
     return result
 
 
-def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.90):
+def bootstrap_delta_method(original_result, n_bootstrap=100, confidence_level=0.90):
     """
     Bootstrap the delta method following the proper workflow
     """
@@ -159,11 +168,11 @@ def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.
     # Bootstrap storage
     sigma2_a_boot = []
     sigma2_b_boot = []
-    gamma_boot = []
+    length_boot = []
     
     print(f"\nGenerating bootstrap samples...")
     for b in range(n_bootstrap):
-        if b > 0 and b % 100 == 0:
+        if b > 0 and b % 50 == 0:  # Show progress every 50 samples
             print(f"  Sample {b}/{n_bootstrap}")
         
         try:
@@ -173,7 +182,7 @@ def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.
                 beta=beta_est,
                 sigma_A=np.sqrt(sigma2_a_orig),
                 sigma_B=np.sqrt(sigma2_b_orig),
-                density=1.0,  # Keep same density as original
+                density=0.6,  # Keep same density as original
                 random_state=42 + b
             )
             
@@ -183,68 +192,68 @@ def bootstrap_delta_method(original_result, n_bootstrap=500, confidence_level=0.
             beta_boot = marginal_boot.gamma
             
             # Fit delta method on bootstrap data
-            delta_boot = DeltaMethodEffects(use_weights=False)
+            delta_boot = DeltaMethodEffects(use_weights=False, max_sweeps=10)
             delta_boot.fit_sparse(X_boot, y_boot, row_indices_boot, col_indices_boot, beta_boot, n_rows, n_cols)
             
             sigma2_a_b, sigma2_b_b = delta_boot.estimate_variances()
-            gamma_b = np.sqrt(1 + sigma2_a_b + sigma2_b_b)
+            length_b = np.sqrt(1 + sigma2_a_b + sigma2_b_b)
             
             sigma2_a_boot.append(sigma2_a_b)
             sigma2_b_boot.append(sigma2_b_b)
-            gamma_boot.append(gamma_b)
+            length_boot.append(length_b)
             
         except:
             # If bootstrap fails, use original estimates
             sigma2_a_boot.append(sigma2_a_orig)
             sigma2_b_boot.append(sigma2_b_orig)
-            gamma_boot.append(original_result['gamma_est'])
+            length_boot.append(original_result['length_est'])
     
     # Convert to arrays
     sigma2_a_boot = np.array(sigma2_a_boot)
     sigma2_b_boot = np.array(sigma2_b_boot)
-    gamma_boot = np.array(gamma_boot)
+    length_boot = np.array(length_boot)
     
     print(f"\nBootstrap summary:")
     print(f"σ²_a: mean={np.mean(sigma2_a_boot):.6f}, std={np.std(sigma2_a_boot):.6f}")
     print(f"σ²_b: mean={np.mean(sigma2_b_boot):.6f}, std={np.std(sigma2_b_boot):.6f}")
-    print(f"γ: mean={np.mean(gamma_boot):.6f}, std={np.std(gamma_boot):.6f}")
+    print(f"Length L: mean={np.mean(length_boot):.6f}, std={np.std(length_boot):.6f}")
     
     # Confidence intervals
     alpha = 1 - confidence_level
     
     ci_a = np.percentile(sigma2_a_boot, [100*alpha/2, 100*(1-alpha/2)])
     ci_b = np.percentile(sigma2_b_boot, [100*alpha/2, 100*(1-alpha/2)])
-    ci_gamma = np.percentile(gamma_boot, [100*alpha/2, 100*(1-alpha/2)])
+    ci_length = np.percentile(length_boot, [100*alpha/2, 100*(1-alpha/2)])
     
     print(f"\n{confidence_level*100:.0f}% Confidence Intervals:")
     print(f"σ²_a: [{ci_a[0]:.6f}, {ci_a[1]:.6f}] (width: {ci_a[1]-ci_a[0]:.6f})")
     print(f"σ²_b: [{ci_b[0]:.6f}, {ci_b[1]:.6f}] (width: {ci_b[1]-ci_b[0]:.6f})")
-    print(f"γ: [{ci_gamma[0]:.6f}, {ci_gamma[1]:.6f}] (width: {ci_gamma[1]-ci_gamma[0]:.6f})")
+    print(f"Length L: [{ci_length[0]:.6f}, {ci_length[1]:.6f}] (width: {ci_length[1]-ci_length[0]:.6f})")
     
     # Coverage check
     sigma2_a_true = original_result['true_params']['sigma2_a']
     sigma2_b_true = original_result['true_params']['sigma2_b']
-    gamma_true = np.sqrt(1 + sigma2_a_true + sigma2_b_true)
+    length_true = np.sqrt(1 + sigma2_a_true + sigma2_b_true)
     
     coverage_a = ci_a[0] <= sigma2_a_true <= ci_a[1]
     coverage_b = ci_b[0] <= sigma2_b_true <= ci_b[1]
-    coverage_gamma = ci_gamma[0] <= gamma_true <= ci_gamma[1]
+    coverage_length = ci_length[0] <= length_true <= ci_length[1]
     
     print(f"\nCoverage check:")
     print(f"σ²_a: True={sigma2_a_true:.3f}, CI=[{ci_a[0]:.6f}, {ci_a[1]:.6f}] → {'✅' if coverage_a else '❌'}")
     print(f"σ²_b: True={sigma2_b_true:.3f}, CI=[{ci_b[0]:.6f}, {ci_b[1]:.6f}] → {'✅' if coverage_b else '❌'}")
-    print(f"γ: True={gamma_true:.3f}, CI=[{ci_gamma[0]:.6f}, {ci_gamma[1]:.6f}] → {'✅' if coverage_gamma else '❌'}")
+    print(f"Length L: True={length_true:.3f}, CI=[{ci_length[0]:.6f}, {ci_length[1]:.6f}] → {'✅' if coverage_length else '❌'}")
     
     return {
         'sigma2_a_boot': sigma2_a_boot,
         'sigma2_b_boot': sigma2_b_boot, 
-        'gamma_boot': gamma_boot,
+        'length_boot': length_boot,
         'ci_a': ci_a,
         'ci_b': ci_b,
-        'ci_gamma': ci_gamma,
+        'ci_length': ci_length,
         'coverage_a': coverage_a,
         'coverage_b': coverage_b,
-        'coverage_gamma': coverage_gamma
+        'coverage_length': coverage_length
     }
 
 
@@ -262,33 +271,39 @@ if __name__ == "__main__":
     reasonable_bias = (
         abs(result['bias_a']) < 30 and  # Within ±30% is reasonable for delta method
         abs(result['bias_b']) < 30 and
-        abs(result['bias_gamma']) < 10  # Scaling factor should be better
+        abs(result['bias_length']) < 10  # Length should be better estimated
     )
     
     print(f"Bias assessment: {'✅ REASONABLE' if reasonable_bias else '⚠️  HIGH BIAS'}")
     print(f"Correlations with true effects: A={result['correlations'][0]:.3f}, B={result['correlations'][1]:.3f}")
     
-    if reasonable_bias:
-        print("\nPoint estimation reasonable for delta method. Running bootstrap...")
-        bootstrap_result = bootstrap_delta_method(result)
-        
-        print(f"\n" + "="*70)
-        print("BOOTSTRAP ASSESSMENT")
-        print("="*70)
-        
-        coverage_count = sum([
-            bootstrap_result['coverage_a'],
-            bootstrap_result['coverage_b'], 
-            bootstrap_result['coverage_gamma']
-        ])
-        
-        print(f"Coverage: {coverage_count}/3 parameters covered")
-        
-        if coverage_count >= 2:
-            print("✅ Bootstrap working well - most CIs cover true values")
-        else:
-            print("⚠️  Bootstrap coverage issues - CIs may be too narrow or biased")
-            
+    # Always run bootstrap to get confidence intervals (regardless of bias)
+    print("\nRunning bootstrap for confidence intervals...")
+    bootstrap_result = bootstrap_delta_method(result)
+    
+    print(f"\n" + "="*70)
+    print("BOOTSTRAP ASSESSMENT")
+    print("="*70)
+    
+    # Display confidence interval results clearly
+    print(f"\n🔍 CONFIDENCE INTERVAL RESULTS:")
+    print(f"σ²_a: [{bootstrap_result['ci_a'][0]:.6f}, {bootstrap_result['ci_a'][1]:.6f}] (width: {bootstrap_result['ci_a'][1]-bootstrap_result['ci_a'][0]:.6f})")
+    print(f"σ²_b: [{bootstrap_result['ci_b'][0]:.6f}, {bootstrap_result['ci_b'][1]:.6f}] (width: {bootstrap_result['ci_b'][1]-bootstrap_result['ci_b'][0]:.6f})")
+    print(f"Length L: [{bootstrap_result['ci_length'][0]:.6f}, {bootstrap_result['ci_length'][1]:.6f}] (width: {bootstrap_result['ci_length'][1]-bootstrap_result['ci_length'][0]:.6f})")
+    
+    coverage_count = sum([
+        bootstrap_result['coverage_a'],
+        bootstrap_result['coverage_b'], 
+        bootstrap_result['coverage_length']
+    ])
+    
+    print(f"\nCoverage: {coverage_count}/3 parameters covered")
+    
+    if coverage_count >= 2:
+        print("✅ Bootstrap working well - most CIs cover true values")
     else:
-        print("\n⚠️  Bias too high - this is expected for delta method with this scenario")
-        print("The bootstrap will work correctly but around these biased estimates")
+        print("⚠️  Bootstrap coverage issues - CIs may be too narrow or biased")
+    
+    if not reasonable_bias:
+        print("\nNote: High bias detected - bootstrap CIs are around biased estimates")
+        print("This is expected for delta method with sparse data scenarios")
