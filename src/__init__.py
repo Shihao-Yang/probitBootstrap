@@ -12,6 +12,11 @@ from .probit_models import (
     simulate_probit_data
 )
 
+from .delta_method import (
+    DeltaMethodEffects,
+    simulate_crossed_data
+)
+
 from .arc_method import (
     ARCEstimator,
     compute_sandwich_variance
