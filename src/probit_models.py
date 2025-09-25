@@ -143,7 +143,7 @@ class MarginalProbit:
         Parameters
         ----------
         X : array-like, shape (n_samples, n_features)
-            Covariate matrix (should include intercept)
+            Design matrix
         y : array-like, shape (n_samples,)
             Binary response vector
         max_iter : int
@@ -154,8 +154,14 @@ class MarginalProbit:
         X = np.asarray(X)
         y = np.asarray(y)
         
+        # Ensure correct shapes
+        if X.ndim == 1:
+            X = X.reshape(-1, 1)
+        y = y.flatten()
+        
         # Initialize with OLS estimate
-        self.gamma = np.linalg.lstsq(X, y - 0.5, rcond=None)[0]
+        y_centered = (y - 0.5).reshape(-1, 1)
+        self.gamma = np.linalg.lstsq(X, y_centered, rcond=None)[0].flatten()
         
         for i in range(max_iter):
             score = self.score(self.gamma, X, y)
