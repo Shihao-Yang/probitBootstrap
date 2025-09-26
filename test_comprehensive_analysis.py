@@ -26,6 +26,8 @@ import pandas as pd
 from tqdm import tqdm
 import warnings
 from functools import partial
+from datetime import datetime
+import gc  # For memory management in large-scale runs
 
 # Add src to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
@@ -37,17 +39,17 @@ from src.interruption_handler import InterruptionHandler
 # SIMULATION PARAMETERS - UNIFIED CONFIGURATION
 # =============================================================================
 
-# Core simulation parameters - OPTIMIZED FOR PRODUCTION
-N_SIMULATIONS = 5              # Number of repeated simulations (increase to 50-100 for full analysis)
-N_OBS = 8000                   # Number of observations per simulation  
-N_ROWS = 80                    # Number of row effects
-N_COLS = 120                   # Number of column effects
+# Core simulation parameters - LARGE SCALE PRODUCTION
+N_SIMULATIONS = 100            # Number of repeated simulations (full large-scale analysis)
+N_OBS = 8000                  # Number of observations per simulation (increased for stability)
+N_ROWS = 100                   # Number of row effects (increased)
+N_COLS = 500                   # Number of column effects (increased)
 N_FEATURES = 6                 # Total features (4 non-zero + 2 null)
-DENSITY = 0.6                  # Sparsity of (row, col) combinations
+DENSITY = 0.4                  # Sparsity of (row, col) combinations (increased for more data)
 RANDOM_SEED = 42               # For reproducibility
 
-# Bootstrap parameters - OPTIMIZED FOR PRODUCTION
-N_BOOTSTRAP = 20               # Bootstrap samples per simulation (increase to 50-100 for full analysis)
+# Bootstrap parameters - LARGE SCALE PRODUCTION
+N_BOOTSTRAP = 100              # Bootstrap samples per simulation (full large-scale analysis)
 ALPHA = 0.10                   # Significance level for CIs (90% intervals)
 
 # True parameters - INCLUDING NULL COEFFICIENTS FOR CALIBRATION
@@ -89,7 +91,7 @@ class UnifiedBootstrap:
     between gamma estimation and variance component estimation.
     """
     
-    def __init__(self, n_bootstrap=100, alpha=0.05, max_delta_sweeps=10):
+    def __init__(self, n_bootstrap=100, alpha=0.05, max_delta_sweeps=20):
         self.n_bootstrap = n_bootstrap
         self.alpha = alpha
         self.max_delta_sweeps = max_delta_sweeps
@@ -151,7 +153,7 @@ class UnifiedBootstrap:
                 
                 # Bootstrap marginal probit
                 boot_marginal = MarginalProbit()
-                boot_marginal.fit(X_boot, y_boot, max_iter=10)  # Reduced iterations for fast testing
+                boot_marginal.fit(X_boot, y_boot, max_iter=100)  # Increased iterations for large-scale stability
                 gamma_bootstrap[b] = boot_marginal.gamma.copy()
                 
                 # Bootstrap delta method (if original succeeded)
@@ -248,7 +250,7 @@ def run_unified_simulation(sim_idx, verbose=True):
             print(f"  Response rate: {np.mean(y):.3f}")
         
         # Run unified bootstrap analysis
-        bootstrap = UnifiedBootstrap(n_bootstrap=N_BOOTSTRAP, alpha=ALPHA, max_delta_sweeps=5)  # Reduced sweeps for testing
+        bootstrap = UnifiedBootstrap(n_bootstrap=N_BOOTSTRAP, alpha=ALPHA, max_delta_sweeps=20)  # Full sweeps for large-scale analysis
         np.random.seed(RANDOM_SEED + sim_idx * 1000)  # Bootstrap-specific seed
         
         results = bootstrap.bootstrap_analysis(X, y, row_indices, col_indices, 
@@ -276,9 +278,10 @@ def run_unified_simulation(sim_idx, verbose=True):
         }
         
     except Exception as e:
-        print(f"  ERROR in simulation {sim_idx + 1}: {str(e)}")
+        print(f"  ❌ ERROR in simulation {sim_idx + 1}: {str(e)}")
         return {
             'success': False,
+            'sim_idx': sim_idx,
             'error': str(e)
         }
 
@@ -454,7 +457,9 @@ def create_individual_bootstrap_pdf(results, theoretical_values):
         print("No successful results for PDF generation")
         return
     
-    pdf_path = 'results/individual_bootstrap_distributions.pdf'
+    # Add timestamp for large-scale runs
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    pdf_path = f'results/individual_bootstrap_distributions_{timestamp}.pdf'
     
     with PdfPages(pdf_path) as pdf:
         for dataset_idx, result in enumerate(successful_results):
@@ -903,11 +908,14 @@ def create_comprehensive_visualizations(results, analysis_results, theoretical_v
     plt.suptitle('Comprehensive Marginal Probit Analysis with Bootstrap Calibration', 
                 fontsize=16, y=0.98)
     
-    plt.savefig('results/comprehensive_marginal_probit_analysis.png', 
-                dpi=300, bbox_inches='tight')
+    # Add timestamp for large-scale runs
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f'results/comprehensive_marginal_probit_analysis_{timestamp}.png'
+    
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
     plt.show()
     
-    print("  ✓ Comprehensive visualization saved to results/comprehensive_marginal_probit_analysis.png")
+    print(f"  ✓ Comprehensive visualization saved to {filename}")
 
 # =============================================================================
 # MAIN EXECUTION
@@ -966,6 +974,16 @@ def main():
     print(f"  Rows: {N_ROWS}, Columns: {N_COLS}")
     print(f"  Significance level: {ALPHA}")
     
+    # Estimate runtime for large-scale analysis
+    estimated_time_per_sim = 120  # seconds per simulation (conservative estimate for 100 bootstrap)
+    total_estimated_time = (N_SIMULATIONS * estimated_time_per_sim) / 3600
+    print(f"  Estimated runtime: {total_estimated_time:.1f} hours")
+    print(f"  Total bootstrap samples: {N_SIMULATIONS * N_BOOTSTRAP:,}")
+    print(f"  📊 Large-scale production analysis configured")
+    print(f"  ⚙️  Enhanced delta method convergence (20 sweeps, ε=1e-8)")
+    print(f"  🔧 Marginal probit: 100 iterations for stability")
+    print(f"  💾 Memory cleanup every 10 simulations, progress reports every 25")
+    
     # Compute theoretical values
     theoretical_values = compute_theoretical_values()
     
@@ -997,6 +1015,15 @@ def main():
         for i in tqdm(range(N_SIMULATIONS), desc="Unified Simulations"):
             result = run_unified_simulation(i, verbose=(i < 3))
             handler.add_result(result)
+            
+            # Memory cleanup for large-scale runs
+            if (i + 1) % 10 == 0:
+                gc.collect()  # Force garbage collection every 10 simulations
+                if (i + 1) % 25 == 0:
+                    print(f"\n📊 Progress checkpoint: {i+1}/{N_SIMULATIONS} simulations completed")
+                    if results and len([r for r in results if r.get('success')]) > 0:
+                        success_rate = len([r for r in results if r.get('success')]) / len(results) * 100
+                        print(f"   Current success rate: {success_rate:.1f}%")
     
     # Comprehensive analysis
     analysis_results = analyze_comprehensive_results(results, theoretical_values)
@@ -1016,7 +1043,8 @@ def main():
         print("✓ Significance test calibration completed")
         print("✓ Delta method variance component analysis completed")
         print("✓ Comprehensive visualizations created (includes σ_A, σ_B, scaling factor)")
-        print("✓ Results saved to results/comprehensive_marginal_probit_analysis.png")
+        print(f"✓ Results saved with timestamp for large-scale analysis")
+        print(f"✓ Individual bootstrap distributions PDF generated")
         
         # Summary statistics
         print(f"\nKey Findings Summary:")
