@@ -1,0 +1,136 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb, amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[labelfont=bf,font=small]{caption}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue]{hyperref}
+
+\setlist{nosep,leftmargin=1.25em}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\title{Marginal Probit Analysis with Pigeonhole Bootstrap}
+\date{\today}
+\author{Shihao Yang (Georgia Tech)}
+
+\begin{document}
+\maketitle
+
+\section{Summary of Findings}
+\begin{itemize}
+  \item A \emph{marginal probit} model that ignores crossed random effects consistently estimates the attenuated coefficients $\boldsymbol{\gamma}$.
+  \item Pigeonhole bootstrap delivers well-calibrated uncertainty for $\boldsymbol{\gamma}$: $90\%$ confidence intervals achieve $\approx 90\%$ coverage in large-scale simulations (except intercept $\gamma_0$, see later point).
+  \item Testing $H_0:\beta_k=0$ is equivalent to testing $H_0:\gamma_k=0$. Hence, marginal probit + pigeonhole bootstrap gives an unbiased null test for each coefficient.
+  \item Bootstrap point estimates for the \emph{intercept} display noticeable bias; this appears to be an intercept-specific phenomenon and warrants further investigation.
+  \item To recover $\boldsymbol{\beta}$ from $\boldsymbol{\gamma}$ we require the scaling factor $L=\sqrt{1+\sigma_a^2+\sigma_b^2}$. A first-order delta-method estimator is implemented; $\widehat{\sigma}_a$ is accurate in our runs, while $\widehat{\sigma}_b$ under-performs, likely indicating some problems in the delta-method approximation.
+\end{itemize}
+
+\section{Method} 
+\textbf{Model and Notation.}
+We observe binary outcomes $Y_{ij}\in\{0,1\}$ for row $i\in\{1,\dots,R\}$ and column $j\in\{1,\dots,C\}$ with covariates $\mathbf{x}_{ij}\in\mathbb{R}^p$.
+The \emph{true} probit mixed model with crossed random effects is
+\begin{equation}
+\Pr(Y_{ij}=1\mid a_i,b_j)=\Phi\!\left(\mathbf{x}_{ij}^{\!\top}\boldsymbol{\beta}+a_i+b_j\right),\qquad
+a_i\stackrel{\text{iid}}{\sim}\mathcal{N}(0,\sigma_a^2),\quad
+b_j\stackrel{\text{iid}}{\sim}\mathcal{N}(0,\sigma_b^2),
+\end{equation}
+where $\Phi$ is the standard normal cdf. The missingness is a serious complication, we only observe very sparse $(i,j)$. 
+
+
+Marginalizing over $(a_i,b_j)$ yields the \emph{marginal probit} model
+\begin{equation}
+\Pr(Y_{ij}=1)=\Phi\!\left(\mathbf{x}_{ij}^{\!\top}\boldsymbol{\gamma}\right),
+\end{equation}
+with attenuation
+\begin{equation}
+\boldsymbol{\gamma} = \boldsymbol{\beta}/\,L,\qquad L=\sqrt{1+\sigma_a^2+\sigma_b^2}.
+\end{equation}
+Thus the marginal probit MLE consistently estimates $\boldsymbol{\gamma}$, not $\boldsymbol{\beta}$. Critically, for each coordinate $k$, $\beta_k=0\iff\gamma_k=0$, so null-hypothesis tests coincide.
+
+\textbf{Methods.}
+\begin{enumerate}[label=\textbf{(\arabic*)}]
+  \item \textbf{Marginal Probit.} Fit a standard probit GLM to $(Y,\mathbf{X})$, ignoring random effects, to obtain $\widehat{\boldsymbol{\gamma}}$ and fitted probabilities $\hat p_{ij}=\Phi(\mathbf{x}_{ij}^{\!\top}\widehat{\boldsymbol{\gamma}})$.
+  \item \textbf{Pigeonhole Bootstrap.} Resample rows and columns with replacement to preserve the crossed structure; for each bootstrap replicate, refit the marginal probit to obtain $\widehat{\boldsymbol{\gamma}}^{\!*}$ and form percentile/basic confidence intervals and tests.
+  \item \textbf{Delta-Method Scaling.} 
+  Since 
+
+  \[
+  \mathbb{E}[Y_{ij}] = \Phi\!\left(\eta_{ij}+a_i+b_j\right)\approx p_{ij}+\varphi(\eta_{ij})(a_i+b_j) \quad \eta_{ij} = \mathbf{x}_{ij}^{\!\top}{\boldsymbol{\gamma}}
+  \]
+  We can define residual-like terms
+  \begin{equation}
+  r_{ij}:=\frac{Y_{ij}-\hat p_{ij}}{\phi(\hat\eta_{ij})},\quad \hat\eta_{ij}=\mathbf{x}_{ij}^{\!\top}\widehat{\boldsymbol{\gamma}}, \quad a_i + b_j \approx r_{ij}
+  \end{equation}
+  where $\phi$ is the standard normal pdf. In implementation, a small value (1e-8) is added on the denominator for numeric stability.
+  Aggregate $r_{ij}$ by row/column to get effect proxies $\hat a_i,\hat b_j$, then set
+  \begin{equation}
+  \widehat{\sigma}_a^2=\mathrm{Var}(\hat a_i),\qquad \widehat{\sigma}_b^2=\mathrm{Var}(\hat b_j),\qquad
+  \widehat{L}=\sqrt{\,1+\widehat{\sigma}_a^{\,2}+\widehat{\sigma}_b^{\,2}\,},\qquad
+  \widehat{\boldsymbol{\beta}}\approx \widehat{\boldsymbol{\gamma}}\;\widehat{L}.
+  \end{equation}
+\end{enumerate}
+
+\section{Numerical Simulation}
+\textbf{Large-Scale Simulation Design (Current Production).}
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Parameter & Value \\
+\midrule
+$N_{\text{SIMULATIONS}}$ & $100$ \\
+$N_{\text{OBS}}$ & $8000$ \\
+$N_{\text{ROWS}}~(R)$ & $100$ \\
+$N_{\text{COLS}}~(C)$ & $500$ \\
+$N_{\text{FEATURES}}~(p)$ & $6$ (4 non-zero + 2 null) \\
+$N_{\text{BOOTSTRAP}}$ & $100$ \\
+$\alpha$ & $0.10$ (90\% CI) \\
+$\text{TRUE\_BETA}$ & $[-0.5,~0.8,~-0.3,~0.6,~0.0,~0.0]$ \\
+$\text{TRUE } \sigma_a$ & $0.4$ \\
+$\text{TRUE } \sigma_b$ & $0.3$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Empirical Results (What Works Today).}
+\begin{itemize}
+  \item $\widehat{\boldsymbol{\gamma}}$ from marginal probit centers tightly around the true attenuated coefficients across 100 simulations.
+  \item Pigeonhole bootstrap achieves $\approx 90\%$ empirical coverage for 90\% CIs over $\gamma$ (including nulls).
+  \item Null tests via $\gamma_k$ are correctly calibrated (rejection $\approx 10\%$ at $\alpha=0.10$ for true nulls) with strong power on non-nulls.
+  \item Intercept: bootstrap point estimates show notable bias; an intercept-specific mechanism is suspected.
+  \item Delta-method variance components: $\widehat{\sigma}_a$ tracks the truth well; $\widehat{\sigma}_b$ is biased (overestimated) in current runs despite nominal row/column symmetry. This is a red flag. Further investigation is needed.
+\end{itemize}
+
+\begin{figure}[h!]
+  \centering
+  \includegraphics[width=\linewidth]{comprehensive_marginal_probit_analysis_20250925_220519.png}
+  \caption{Diagnostic panel for marginal probit and pigeonhole bootstrap calibration: parameter histograms, bias comparisons, CI coverage, and scaling-factor diagnostics.}
+\end{figure}
+
+\section{Discussion}
+
+\paragraph{Goal}
+The goal is to leverage pigeonhole bootstrap and the relationship $\beta = \gamma L$ to get a very simple algorithm that estimates coefficients with correct confidence–interval coverage and correctly sized hypothesis tests. 
+
+\paragraph{Strategy}
+
+To that end, $\gamma$ and on $L$ can have separate CIs and hypothesis testing. This separation is natural because $\beta_k=0 \iff \gamma_k=0$, so valid hypothesis tests for $\beta_k$ follow directly from tests on $\gamma_k$. 
+
+\paragraph{What works.}
+A standard probit GLM that ignores the random effects, combined with a pigeonhole bootstrap, provides well-calibrated uncertainty for $\boldsymbol{\gamma}$: the empirical coverage of $90\%$ CIs is close to $90\%$, and null-hypothesis tests for $\gamma_k$ are correctly sized. One exception is the intercept, for which bootstrap point estimates display noticeable bias; this appears to be an intercept-specific phenomenon that merits separate investigation (e.g., centering, link asymmetry, and the resampling of sparse cells).
+
+\paragraph{What needs work.}
+The bottleneck is the scaling factor $L$. The first-order delta-method construction delivers a reasonable $\widehat{\sigma}_a$ but an underperforming $\widehat{\sigma}_b$ in the current design, despite nominal symmetry. There is definetly some sensitivity to imbalance in $(R,C)$ and sparsity. In the extreme case estimated $a_i, b_j$ will be overfitted to explain everything in the $r_{ij}$ and therefore overestimate the variance.
+
+We also experimented with an EM algorithm based on the probit latent-variable representation. While conceptually attractive, in practice it was numerically unstable, biased in variance component recovery, and slow in large-scale sparse designs. 
+
+
+\paragraph{ARC method.}
+A more reliable approach comes from the ARC framework \cite{bellio2025consistent}, which uses row-only and column-only random-effect fits to estimate $\sigma_a^2$ and $\sigma_b^2$ separately. The derivations are elegant, and empirically the method performs very well. Among the options we have examined, the ARC procedure remains the most accurate and promising, and we view it as the current state-of-the-art. 
+
+\bibliographystyle{plain}
+\bibliography{ref}
+
+\end{document}
